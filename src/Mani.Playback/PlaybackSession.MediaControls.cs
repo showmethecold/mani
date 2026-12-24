@@ -53,7 +53,24 @@ public sealed partial class PlaybackSession
             Get("audio-out-params/format"), Get("audio-codec-name"), Get("audio-spdif"), Flag("pause"), _audioDeviceFallback, _audioRecoveryFailed);
     });
 
-    // Serialized per-key updates preserve other filters and avoid reordered EQ/device writes.
+    private async Task<(string Key, string? Actual, bool Applied)> ApplyPreferenceFieldAsync(MediaPreference field, MediaPreferences preferences)
+    {
+        string? actual = null;
+        try
+        {
+            string requested = preferences.Get(field.Key);
+            string value = field.Key == "Font"
+                ? await Invoke(() => SubtitleFontFallback.Resolve(requested)).ConfigureAwait(false)
+                : requested;
+            await SetAsync(field.Property, value).ConfigureAwait(false);
+            actual = (await GetPropertiesAsync(field.Property).ConfigureAwait(false))[field.Property];
+            if (field.Key == "Letterbox") await SetAsync("sub-ass-force-margins", preferences.Letterbox).ConfigureAwait(false);
+            if (field.Key == "AudioDevice") await RefreshSelectedAudioDeviceAsync().ConfigureAwait(false);
+            return (field.Key, actual, true);
+        }
+        catch (InvalidOperationException) when (IsAvailable) { return (field.Key, actual, false); }
+    }
+
     public async Task<MediaPreferenceResult> ApplyMediaPreferencesAsync(MediaPreferences preferences, CancellationToken token = default)
     {
         preferences.Validate();
@@ -62,26 +79,36 @@ public sealed partial class PlaybackSession
         {
             var actual = new Dictionary<string, string>();
             var unsupported = new List<string>();
+            void Record((string Key, string? Actual, bool Applied) result)
+            {
+                // Preserve readback even if a dependent operation failed.
+                if (result.Actual is not null) actual[result.Key] = result.Actual;
+                if (!result.Applied)
+                {
+                    _appliedMediaPreferences.Remove(result.Key);
+                    unsupported.Add(result.Key);
+                    return;
+                }
+                // Cache the requested font, not the resolved fallback.
+                _appliedMediaPreferences[result.Key] = preferences.Get(result.Key);
+            }
+
+            var subtitles = new List<MediaPreference>();
             foreach (var field in MediaPreferences.Fields.Where(f => f.Property.Length > 0))
             {
                 token.ThrowIfCancellationRequested();
                 if (_appliedMediaPreferences.GetValueOrDefault(field.Key) == preferences.Get(field.Key)) continue;
-                try
-                {
-                    string requested = preferences.Get(field.Key);
-                    // Resolve only the generic default, on the session worker. Cache the
-                    // requested preference below so unrelated edits do not reset subtitles.
-                    string value = field.Key == "Font"
-                        ? await Invoke(() => SubtitleFontFallback.Resolve(requested)).ConfigureAwait(false)
-                        : requested;
-                    await SetAsync(field.Property, value).ConfigureAwait(false);
-                    actual[field.Key] = (await GetPropertiesAsync(field.Property).ConfigureAwait(false))[field.Property];
-                    if (field.Key == "Letterbox") await SetAsync("sub-ass-force-margins", preferences.Letterbox).ConfigureAwait(false);
-                    if (field.Key == "AudioDevice") await RefreshSelectedAudioDeviceAsync().ConfigureAwait(false);
-                    _appliedMediaPreferences[field.Key] = preferences.Get(field.Key);
-                }
-                catch (InvalidOperationException) when (IsAvailable) { _appliedMediaPreferences.Remove(field.Key); unsupported.Add(field.Key); }
+                if (field.Group.StartsWith("Subtitle", StringComparison.Ordinal)) subtitles.Add(field);
+                else Record(await ApplyPreferenceFieldAsync(field, preferences).ConfigureAwait(false));
             }
+
+            // Independent subtitle writes can share a pump cycle. Keep device and EQ
+            // changes serialized, and drain all replies before releasing the edit lock.
+            token.ThrowIfCancellationRequested();
+            var results = await Task.WhenAll(subtitles.Select(field => ApplyPreferenceFieldAsync(field, preferences))).ConfigureAwait(false);
+            foreach (var result in results) Record(result);
+            token.ThrowIfCancellationRequested();
+
             if (_appliedMediaPreferences.GetValueOrDefault("audio-spdif") != preferences.Spdif)
             {
                 try

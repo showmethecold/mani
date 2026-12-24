@@ -16,6 +16,7 @@ public sealed class M5ReviewRegressionTests
         public FakeMpvClient Client { get; } = new();
         public ConcurrentQueue<string[]> Commands { get; } = new();
         public string? FailedProperty;
+        public Func<FakeMpvClient.Command, bool>? DeferReply;
         public bool FailEqualizer;
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _pump;
@@ -28,6 +29,7 @@ public sealed class M5ReviewRegressionTests
                 await foreach (var command in Client.Commands.Reader.ReadAllAsync(_stop.Token))
                 {
                     var args = command.Arguments; Commands.Enqueue(args);
+                    if (DeferReply?.Invoke(command) == true) continue;
                     bool fail = (args[0] == "set" && args[1] == FailedProperty) || (args[0] == "af" && FailEqualizer);
                     if (!fail && args[0] == "set") Client.Properties[args[1]] = args[2];
                     Client.Reply(command, fail ? -12 : 0);
@@ -148,6 +150,74 @@ public sealed class M5ReviewRegressionTests
         await session.SelectAudioDeviceAsync(prefs.AudioDevice, Token);
         Assert.Equal(count, engine.Commands.Count);
         Assert.DoesNotContain(engine.Commands, c => c[0] == "set" && c[1] == "pause");
+    }
+
+    [Fact]
+    public async Task IndependentSubtitleWritesCanReplyOutOfOrderAndRetryOnlyTheFailure()
+    {
+        await using var engine = new Engine(); await using var session = await engine.Client.Create();
+        var pending = new ConcurrentDictionary<string, FakeMpvClient.Command>();
+        var bothSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.DeferReply = command =>
+        {
+            if (command.Arguments is not ["set", "sub-bold" or "sub-italic", _]) return false;
+            pending[command.Arguments[1]] = command;
+            if (pending.Count == 2) bothSent.TrySetResult();
+            return true;
+        };
+        var prefs = new MediaPreferences { Bold = "yes", Italic = "yes" };
+        var applying = session.ApplyMediaPreferencesAsync(prefs, Token);
+        await bothSent.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
+        Assert.False(applying.IsCompleted);
+        engine.Client.Properties["sub-italic"] = "yes";
+        engine.Client.Reply(pending["sub-italic"]);
+        engine.Client.Reply(pending["sub-bold"], -12);
+        var result = await applying;
+        Assert.Equal("Bold", Assert.Single(result.Unsupported));
+        Assert.Equal("yes", result.Actual["Italic"]);
+
+        engine.DeferReply = null;
+        int before = engine.Commands.Count;
+        Assert.Empty((await session.ApplyMediaPreferencesAsync(prefs, Token)).Unsupported);
+        Assert.Equal("sub-bold", Assert.Single(engine.Commands.Skip(before))[1]);
+        Assert.Single(engine.Client.Threads);
+    }
+
+    [Fact]
+    public async Task CancellationDrainsSubtitleRepliesBeforeTheNextEdit()
+    {
+        await using var engine = new Engine(); await using var session = await engine.Client.Create();
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var pending = new TaskCompletionSource<FakeMpvClient.Command>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.DeferReply = command => command.Arguments is ["set", "sub-bold", "yes"] && pending.TrySetResult(command);
+        var prefs = new MediaPreferences { Bold = "yes" };
+        var first = session.ApplyMediaPreferencesAsync(prefs, cancel.Token);
+        var held = await pending.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
+        cancel.Cancel();
+        var next = session.ApplyMediaPreferencesAsync(prefs with { Bold = "no" }, Token);
+        Assert.False(first.IsCompleted);
+        Assert.False(next.IsCompleted);
+        engine.Client.Properties["sub-bold"] = "yes";
+        engine.Client.Reply(held);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        Assert.Equal("no", (await next).Actual["Bold"]);
+        Assert.Equal("no", engine.Client.Properties["sub-bold"]);
+    }
+
+    [Fact]
+    public async Task FailedLetterboxFollowUpPreservesReadbackAndRetries()
+    {
+        await using var engine = new Engine { FailedProperty = "sub-ass-force-margins" };
+        await using var session = await engine.Client.Create();
+        var prefs = new MediaPreferences();
+        var result = await session.ApplyMediaPreferencesAsync(prefs, Token);
+        Assert.Equal("Letterbox", Assert.Single(result.Unsupported));
+        Assert.Equal(prefs.Letterbox, result.Actual["Letterbox"]);
+        engine.FailedProperty = null;
+        var retry = await session.ApplyMediaPreferencesAsync(prefs, Token);
+        Assert.Empty(retry.Unsupported);
+        Assert.Equal("Letterbox", Assert.Single(retry.Actual).Key);
+        Assert.Equal(prefs.Letterbox, engine.Client.Properties["sub-ass-force-margins"]);
     }
 
     [Fact]
